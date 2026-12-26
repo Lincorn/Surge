@@ -25,7 +25,9 @@
  *   定时签到不依赖 MITM。
  *
  * 可选 argument（& 分隔）：mode=daily|memberday, welfare=0/1, tasks=0/1,
- *   coupon=0/1, memberday=0/1, notify=0/1, clear=1（清空已保存的 token）
+ *   coupon=0/1, memberday=0/1, notify=0/1, clear=1（清空已保存的 token），
+ *   report=上报接口地址&secret=上报密钥（把签到结果 POST 给自己的接口，
+ *   密钥只写在手机本地的模块 argument 里，不要提交到公开仓库）
  */
 
 "use strict";
@@ -81,6 +83,8 @@ function parseArgument() {
     memberday: true,
     notify: true,
     clear: false,
+    report: "",
+    secret: "",
   };
   if (typeof $argument === "undefined" || !$argument) return cfg;
   String($argument)
@@ -90,7 +94,7 @@ function parseArgument() {
       if (i < 0) return;
       const k = pair.slice(0, i).trim();
       const v = pair.slice(i + 1).trim();
-      if (k === "mode") cfg.mode = v;
+      if (k === "mode" || k === "report" || k === "secret") cfg[k] = v;
       else if (k in cfg) cfg[k] = v !== "0" && v !== "false";
     });
   return cfg;
@@ -106,6 +110,45 @@ function notify(title, subtitle, body) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// 把运行结果 POST 给自己的上报接口（argument 里 report=地址&secret=密钥），
+// 供 Muse 读取后显示到状态面板。没配 report 时什么都不做，失败也不影响签到。
+let reportCfg = null;
+function reportResult(status, mode, body) {
+  if (!reportCfg || !reportCfg.report) return Promise.resolve();
+  const payload = JSON.stringify({
+    app: "sfsy-flclash",
+    status: status,
+    mode: mode,
+    time: new Date().toISOString(),
+    body: String(body || "").slice(0, 1500),
+  });
+  return new Promise((resolve) => {
+    try {
+      $httpClient.post(
+        {
+          url: reportCfg.report,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Report-Secret": reportCfg.secret || "",
+          },
+          body: payload,
+          timeout: 10,
+        },
+        (error, response) => {
+          console.log(
+            "结果上报" +
+              (error ? "失败: " + error : "完成 HTTP " + (response && response.status))
+          );
+          resolve();
+        }
+      );
+    } catch (e) {
+      console.log("结果上报异常: " + e);
+      resolve();
+    }
+  });
 }
 
 /* ---------------- MD5（纯 JS，Surge 无 crypto-js） ---------------- */
@@ -847,6 +890,7 @@ class Account {
 
 async function main() {
   const cfg = parseArgument();
+  reportCfg = cfg;
 
   // http-request / http-response 触发：获取 token
   if (
@@ -873,6 +917,7 @@ async function main() {
       "未获取到 token",
       "请确认 FlClash 已开启 HTTPS 解密（MITM）并信任证书，然后打开微信「顺丰速运」小程序，进入「我的」->「优惠券」或「积分」页面获取 token。"
     );
+    await reportResult("failed", cfg.mode, "未获取到 token，请重新打开微信小程序获取");
     return finish({});
   }
 
@@ -892,17 +937,26 @@ async function main() {
     }
   }
 
+  const body = summaries.join("\n\n").slice(0, 1500);
+  const failed = /失败|异常|失效|风控/.test(body);
   if (cfg.notify && summaries.length && (cfg.mode !== "memberday" || anyNews)) {
-    let body = summaries.join("\n\n");
-    if (body.length > 1500) body = body.slice(0, 1500) + "\n…";
     console.log("顺丰速运签到结果:\n" + body);
     notify("顺丰速运", cfg.mode === "memberday" ? "会员日任务" : "签到结果", body);
+  }
+  // 日常模式每次都上报；会员日每小时只在有新收获或失败时上报，避免刷屏
+  if (cfg.mode !== "memberday" || anyNews || failed) {
+    await reportResult(failed ? "failed" : "done", cfg.mode, body);
   }
   finish({});
 }
 
-main().catch((e) => {
+main().catch(async (e) => {
   console.log("顺丰速运脚本异常: " + (e && e.stack ? e.stack : e));
   notify("顺丰速运签到", "脚本异常", String(e && e.message ? e.message : e));
+  await reportResult(
+    "failed",
+    reportCfg ? reportCfg.mode : "daily",
+    "脚本异常: " + String(e && e.message ? e.message : e)
+  );
   finish({});
 });
