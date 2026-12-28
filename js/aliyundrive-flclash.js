@@ -211,18 +211,49 @@ async function signInAccount(index, refreshToken) {
   return lines;
 }
 
+// MITM 抓 token：拦截 App/网页刷新 token 的请求，保存 body 里的 refresh_token
+function captureToken() {
+  try {
+    const body = $request.body || "";
+    const data = JSON.parse(body);
+    if (data && data.refresh_token) {
+      saveToken(1, data.refresh_token);
+      notify(
+        "阿里云盘",
+        "refresh_token 获取成功",
+        "已保存，定时签到将自动使用。可以关闭获取 token 的重写了。"
+      );
+    } else {
+      console.log("阿里云盘 token 抓取：请求里没有 refresh_token");
+    }
+  } catch (e) {
+    console.log("阿里云盘 token 抓取失败: " + e);
+  }
+  finish({});
+}
+
 async function main() {
   const cfg = parseArgument();
   reportCfg = cfg;
+
+  if (
+    typeof $request !== "undefined" &&
+    $request &&
+    $request.url &&
+    /auth\.aliyundrive\.com\/v2\/account\/token/.test($request.url)
+  ) {
+    captureToken();
+    return;
+  }
 
   if (cfg.clear) {
     $persistentStore.write("", STORE_KEY);
     notify("阿里云盘", "已清空本地 token", "下次运行将使用 argument 里的 refresh_token。");
     return finish({});
   }
-  if (!cfg.refreshTokens.length) {
+  if (!cfg.refreshTokens.length && !loadSavedTokens()["1"]) {
     const msg =
-      "未配置 refresh_token。电脑登录阿里云盘网页版，控制台执行 JSON.parse(localStorage.getItem(\"token\")).refresh_token 获取后填到模块 argument 里。";
+      "未配置 refresh_token。开启模块的获取 token 重写后打开阿里云盘 App 触发抓取，或电脑登录网页版控制台执行 JSON.parse(localStorage.getItem(\"token\")).refresh_token 获取后填到模块 argument 里。";
     notify("阿里云盘签到", "未配置 token", msg);
     await reportResult("failed", msg);
     return finish({});
@@ -231,7 +262,8 @@ async function main() {
   const saved = loadSavedTokens();
   const summaries = [];
   let failed = false;
-  for (let i = 0; i < cfg.refreshTokens.length; i++) {
+  const accountCount = Math.max(cfg.refreshTokens.length, saved["1"] ? 1 : 0);
+  for (let i = 0; i < accountCount; i++) {
     const index = i + 1;
     // 优先用本地保存的轮换后 token，argument 里的作兜底
     const candidates = [saved[String(index)], cfg.refreshTokens[i]].filter(
