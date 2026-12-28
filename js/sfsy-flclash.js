@@ -589,10 +589,48 @@ class Account {
     return !!(res.json && res.json.success && res.json.obj);
   }
 
+  async shareLogin() {
+    const m = this.refreshUrl.match(/[?&]sign=([^&]+)/);
+    if (!m) {
+      this.log("token 链接里没有 sign 参数，跳过 shareLogin");
+      return false;
+    }
+    let sign = m[1];
+    try { sign = decodeURIComponent(sign); } catch (e) {}
+    const url =
+      BASE +
+      "/share/app/shareLogin?bizCode=622&source=SFAPP&sign=" +
+      encodeURIComponent(sign);
+    const res = await this.rawRequest("GET", url, {
+      "User-Agent":
+        "SFMainland_Store_Pro/9.86.0.5 CFNetwork/3860.200.71 Darwin/25.1.0",
+      "Content-Type": "application/json",
+      Accept: "application/json, text/plain, */*",
+      "Accept-Language": "zh-CN,zh-Hans;q=0.9",
+    });
+    if (res.error || !(res.json && res.json.success)) {
+      this.log("shareLogin 失败: " + this.errorText(res));
+      return false;
+    }
+    if (!Object.keys(this.cookies).length) {
+      this.log("shareLogin 成功但未捕获到 Cookie");
+      return false;
+    }
+    return this.checkSession();
+  }
+
   async login() {
     // 先用保存的 Cookie 探活，能用就不碰 token 链接（链接隔夜易失效）
     if (Object.keys(this.cookies).length && (await this.checkSession())) {
       this.log("保存的登录态有效，跳过 token 链接登录");
+      saveCookies(this.refreshUrl, this.cookies);
+      return true;
+    }
+    this.cookies = {};
+    // 备用登录：用 token 链接里的 sign 调 shareLogin 接口换 Cookie
+    // （借鉴 ZaiZaiCat-Checkin），换到的登录态可能比跳转链接更耐久
+    if (await this.shareLogin()) {
+      this.log("shareLogin 登录成功，已保存登录态");
       saveCookies(this.refreshUrl, this.cookies);
       return true;
     }
