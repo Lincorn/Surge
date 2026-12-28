@@ -250,6 +250,54 @@ function randomHex(len) {
   return s;
 }
 
+// sw8 风控头（借鉴 Cat-zaizai/ZaiZaiCat-Checkin 的 code.js 逻辑）：
+// 1-<b64(uuid)>-<b64(uuid)>-0-<b64(key)>-<b64(web)>-<b64(pathname)>-<b64(url_path)>
+function base64Utf8(str) {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c < 0x80) bytes.push(c);
+    else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+    else bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += chars[b0 >> 2];
+    out += chars[((b0 & 3) << 4) | (b1 >> 4)];
+    out += i + 1 < bytes.length ? chars[((b1 & 15) << 2) | (b2 >> 6)] : "=";
+    out += i + 2 < bytes.length ? chars[b2 & 63] : "=";
+  }
+  return out;
+}
+
+function makeUuid() {
+  return (
+    randomHex(8) + "-" + randomHex(4) + "-4" + randomHex(3) + "-" +
+    "89ab"[Math.floor(Math.random() * 4)] + randomHex(3) + "-" + randomHex(12)
+  );
+}
+
+function makeSw8(urlPath) {
+  return [
+    "1",
+    base64Utf8(makeUuid()),
+    base64Utf8(makeUuid()),
+    "0",
+    base64Utf8("fb40817085be4e398e0b6f4b08177746"),
+    base64Utf8("web"),
+    base64Utf8("/n/ryqq/toplist/4"),
+    base64Utf8(urlPath),
+  ].join("-");
+}
+
+function randomDelay(minMs, maxMs) {
+  return sleep(minMs + Math.floor(Math.random() * (maxMs - minMs)));
+}
+
 /* ---------------- 账号存储 ---------------- */
 function loadAccounts() {
   const accounts = MANUAL_URLS.filter(Boolean).slice();
@@ -492,6 +540,9 @@ class Account {
           "User-Agent": UA,
           "Content-Type": "application/json",
           Accept: "application/json, text/plain, */*",
+          sw8: makeSw8("/mcs-mimp" + path),
+          referer:
+            "https://mcs-mimp-web.sf-express.com/superWelfare?citycode=&cityname=&tab=0",
         },
         getSignHeaders()
       );
@@ -623,6 +674,7 @@ class Account {
     }
 
     if (cfg.tasks) {
+      await randomDelay(2000, 5000);
       await this.pointTasks("1");
       await this.pointTasks("3");
     }
@@ -640,28 +692,94 @@ class Account {
     }
     const tasks = (res.json.obj && res.json.obj.taskTitleLevels) || [];
     for (const task of tasks) {
-      if (task.status === 2) {
-        if (SKIP_TASK_TITLES.includes(task.title)) continue;
-        await this.finishTask(task);
-        await this.fetchIntegral(task);
-      } else if (task.status === 1) {
-        await this.fetchIntegral(task);
-      } else if (task.status !== 3) {
-        this.log("任务[" + task.title + "]未知状态[" + task.status + "]");
+      if (task.taskPeriod && task.taskPeriod !== "D") continue;
+      if (task.status === 3) continue;
+      if (SKIP_TASK_TITLES.includes(task.title)) continue;
+      // 任务间随机延迟，模拟真人节奏，降低风控概率
+      await randomDelay(2000, 4000);
+      if (task.status === 1) {
+        // 已完成待领奖：先走对方的批量领奖接口，没领到再走原来的单任务领奖
+        if (!(await this.fetchTasksReward(task))) {
+          await this.fetchIntegral(task);
+        }
+      } else {
+        const finished = await this.finishTask(task);
+        if (finished && !(await this.fetchTasksReward(task))) {
+          await this.fetchIntegral(task);
+        }
       }
     }
   }
 
+  // 提取 taskCode：优先 task.taskCode，没有时从 buttonRedirect 的
+  // _ug_view_param 里解析 taskId（借鉴 ZaiZaiCat-Checkin，部分任务
+  // 不带 taskCode 以前会被直接跳过/失败）
+  extractTaskCode(task) {
+    if (task.taskCode) return task.taskCode;
+    const redirect = task.buttonRedirect || "";
+    if (!redirect) return "";
+    let decoded = redirect;
+    try { decoded = decodeURIComponent(redirect); } catch (e) {}
+    let ugParam = "";
+    const marker = "_ug_view_param=";
+    const idx = decoded.indexOf(marker);
+    if (idx >= 0) {
+      ugParam = decoded.slice(idx + marker.length).split("&")[0];
+    }
+    if (!ugParam) return "";
+    try { ugParam = decodeURIComponent(ugParam); } catch (e) {}
+    try {
+      const data = JSON.parse(ugParam);
+      if (data && data.taskId) return data.taskId;
+    } catch (e) {}
+    const m = ugParam.match(/"taskId"\s*:\s*"([^"]+)"/);
+    return m ? m[1] : "";
+  }
+
   async finishTask(task) {
-    const res = await this.api(
-      "/commonRoutePost/memberEs/taskRecord/finishTask",
-      { taskCode: task.taskCode }
-    );
+    const taskCode = this.extractTaskCode(task);
+    if (!taskCode) {
+      this.log("任务[" + task.title + "]缺少 taskCode，跳过");
+      return false;
+    }
+    task.taskCode = taskCode;
+    // 先用对方的 finishTask 接口，失败再回退原来的接口
+    let res = await this.api("/commonPost/~memberEs~taskRecord~finishTask", {
+      taskCode: taskCode,
+    });
+    if (!(res.json && res.json.success)) {
+      this.log(
+        "完成任务[" + task.title + "]失败(" + this.errorText(res) + ")，换备用接口重试"
+      );
+      res = await this.api("/commonRoutePost/memberEs/taskRecord/finishTask", {
+        taskCode: taskCode,
+      });
+    }
     if (res.json && res.json.success) {
       this.log("完成任务[" + task.title + "]成功");
-    } else {
-      this.log("完成任务[" + task.title + "]失败: " + this.errorText(res));
+      return true;
     }
+    this.log("完成任务[" + task.title + "]失败: " + this.errorText(res));
+    return false;
+  }
+
+  // 对方的批量领奖接口 fetchTasksReward，领到积分返回 true
+  async fetchTasksReward(task) {
+    const res = await this.api(
+      "/commonNoLoginPost/~memberNonactivity~integralTaskStrategyService~fetchTasksReward",
+      { channelType: "1", deviceId: this.deviceId }
+    );
+    if (res.json && res.json.success && Array.isArray(res.json.obj)) {
+      const point = res.json.obj.reduce(
+        (sum, item) => sum + (item.point || 0),
+        0
+      );
+      if (point > 0) {
+        this.addLine("任务[" + task.title + "]奖励: " + point + " 积分", true);
+        return true;
+      }
+    }
+    return false;
   }
 
   async fetchIntegral(task) {
