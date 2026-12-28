@@ -24,7 +24,8 @@
  *   token；这种情况把已有的 sfsyUrl 填到下面 MANUAL_URLS 里即可，
  *   定时签到不依赖 MITM。
  *
- * 可选 argument（& 分隔）：mode=daily|memberday, welfare=0/1, tasks=0/1,
+ * 可选 argument（& 分隔）：mode=daily|memberday|keepalive（保活登录态），
+ *   welfare=0/1, tasks=0/1,
  *   coupon=0/1, memberday=0/1, notify=0/1, clear=1（清空已保存的 token），
  *   report=上报接口地址&secret=上报密钥（把签到结果 POST 给自己的接口，
  *   密钥只写在手机本地的模块 argument 里，不要提交到公开仓库）
@@ -39,6 +40,7 @@ const MANUAL_URLS = [
 ];
 const STORE_KEY = "sfsyAccounts";
 const LEGACY_KEY = "sfsyUrl";
+const COOKIE_KEY = "sfsyCookies";
 const BASE = "https://mcs-mimp-web.sf-express.com/mcs-mimp";
 const UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
@@ -305,6 +307,40 @@ function accountIdentity(url) {
   return found.length ? path + "?" + found.sort().join("&") : url;
 }
 
+// 登录 Cookie 持久化：token 链接隔夜容易失效，把登录后的 Cookie 存下来，
+// 后续运行先用 Cookie 探活，能用就不再访问 token 链接；
+// 配合模块里的保活 cron（mode=keepalive）定期续期，尽量撑过夜。
+function loadCookieStore() {
+  try {
+    const raw = $persistentStore.read(COOKIE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function loadSavedCookies(url) {
+  const entry = loadCookieStore()[accountIdentity(url)];
+  return entry && entry.cookies && typeof entry.cookies === "object"
+    ? Object.assign({}, entry.cookies)
+    : {};
+}
+
+function saveCookies(url, cookies) {
+  try {
+    const store = loadCookieStore();
+    if (cookies && Object.keys(cookies).length) {
+      store[accountIdentity(url)] = { cookies: cookies, updatedAt: Date.now() };
+    } else {
+      delete store[accountIdentity(url)];
+    }
+    $persistentStore.write(JSON.stringify(store), COOKIE_KEY);
+  } catch (e) {
+    console.log("保存登录 Cookie 失败: " + e);
+  }
+}
+
 function captureToken() {
   const url = $request.url;
   const accounts = loadAccounts();
@@ -326,6 +362,8 @@ function captureToken() {
     action = "token 获取成功";
   }
   if (saveAccounts(accounts)) {
+    // 新 token 对应新登录态，清掉旧 Cookie，下次运行重新登录并保存
+    saveCookies(url, null);
     notify(
       "顺丰速运",
       action,
@@ -364,7 +402,11 @@ class Account {
     this.refreshUrl = url;
     this.index = index;
     this.name = "";
-    this.cookies = {};
+    this.cookies = loadSavedCookies(url);
+    const savedMobile = this.cookies["_login_mobile_"];
+    if (savedMobile && /^\d{7,}$/.test(savedMobile)) {
+      this.name = savedMobile.slice(0, 3) + "****" + savedMobile.slice(-4);
+    }
     this.deviceId =
       randomHex(8) + "-" + randomHex(4) + "-" + randomHex(4);
     this.memberDayBlack = false;
@@ -483,7 +525,27 @@ class Account {
     return "HTTP " + res.status;
   }
 
+  // 用当前 Cookie 调一个轻量接口探活，成功说明登录态还有效
+  async checkSession() {
+    const res = await this.api(
+      "/commonPost/~memberIntegral~userInfoService~queryUserInfo",
+      {
+        sysCode: "ESG-CEMP-CORE",
+        optionalColumns: ["usablePoint"],
+        token: "zeTLTYeG0bLetfRk",
+      }
+    );
+    return !!(res.json && res.json.success && res.json.obj);
+  }
+
   async login() {
+    // 先用保存的 Cookie 探活，能用就不碰 token 链接（链接隔夜易失效）
+    if (Object.keys(this.cookies).length && (await this.checkSession())) {
+      this.log("保存的登录态有效，跳过 token 链接登录");
+      saveCookies(this.refreshUrl, this.cookies);
+      return true;
+    }
+    this.cookies = {};
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0) await sleep(1000);
       const res = await this.rawRequest("GET", this.refreshUrl, {
@@ -500,10 +562,16 @@ class Account {
         if (!Object.keys(this.cookies).length) {
           // 旧版 Surge 可能自动跟随跳转并托管 Cookie，继续尝试接口调用
           this.log("登录返回 " + res.status + "，未捕获到 Cookie，继续尝试（依赖客户端自动 Cookie）");
-        } else {
-          this.log("登录成功");
+          return true;
         }
-        return true;
+        if (await this.checkSession()) {
+          this.log("登录成功，已保存登录态");
+          saveCookies(this.refreshUrl, this.cookies);
+          return true;
+        }
+        this.log("token 链接登录后探活失败，登录态已失效");
+        saveCookies(this.refreshUrl, null);
+        return false;
       }
       this.log("登录失败，HTTP " + res.status);
       return false;
@@ -875,16 +943,24 @@ class Account {
       this.addLine("登录失败，token 可能已失效，请重新打开小程序获取", true);
       return;
     }
+    if (cfg.mode === "keepalive") {
+      // 保活：login() 里的探活已经续期过登录态，这里只保存最新 Cookie
+      saveCookies(this.refreshUrl, this.cookies);
+      this.log("保活完成");
+      return;
+    }
     const date = new Date().getDate();
     const isMemberDay = date >= 26 && date <= 28;
     if (cfg.mode === "memberday") {
       if (isMemberDay && cfg.memberday) await this.memberDay();
+      saveCookies(this.refreshUrl, this.cookies);
       return;
     }
     if (cfg.welfare) await this.superWelfare();
     await this.signAndTasks(cfg);
     if (cfg.memberday && isMemberDay) await this.memberDay();
     if (cfg.coupon) await this.couponList();
+    saveCookies(this.refreshUrl, this.cookies);
   }
 }
 
@@ -906,6 +982,7 @@ async function main() {
   if (cfg.clear) {
     $persistentStore.write("", STORE_KEY);
     $persistentStore.write("", LEGACY_KEY);
+    $persistentStore.write("", COOKIE_KEY);
     notify("顺丰速运", "已清空保存的 token", "重新打开微信小程序「我的-优惠券/积分」即可重新获取。");
     return finish({});
   }
@@ -939,12 +1016,17 @@ async function main() {
 
   const body = summaries.join("\n\n").slice(0, 1500);
   const failed = /失败|异常|失效|风控/.test(body);
-  if (cfg.notify && summaries.length && (cfg.mode !== "memberday" || anyNews)) {
+  if (
+    cfg.notify &&
+    summaries.length &&
+    cfg.mode !== "keepalive" &&
+    (cfg.mode !== "memberday" || anyNews)
+  ) {
     console.log("顺丰速运签到结果:\n" + body);
     notify("顺丰速运", cfg.mode === "memberday" ? "会员日任务" : "签到结果", body);
   }
-  // 日常模式每次都上报；会员日每小时只在有新收获或失败时上报，避免刷屏
-  if (cfg.mode !== "memberday" || anyNews || failed) {
+  // 日常模式每次都上报；会员日/保活只在有新收获或失败时上报，避免刷屏
+  if (cfg.mode === "daily" || anyNews || failed) {
     await reportResult(failed ? "failed" : "done", cfg.mode, body);
   }
   finish({});
