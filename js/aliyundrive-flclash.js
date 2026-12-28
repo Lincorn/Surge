@@ -153,7 +153,7 @@ async function getAccessToken(refreshToken) {
 
 async function getReward(accessToken, day) {
   const res = await httpPost(
-    "https://member.aliyundrive.com/v1/activity/sign_in_reward",
+    "https://member.alipan.com/v1/activity/sign_in_reward?_rx-s=mobile",
     {
       "Content-Type": "application/json",
       Authorization: "Bearer " + accessToken,
@@ -174,7 +174,7 @@ async function signInAccount(index, refreshToken) {
   }
 
   const res = await httpPost(
-    "https://member.aliyundrive.com/v1/activity/sign_in_list",
+    "https://member.alipan.com/v1/activity/sign_in_list?_rx-s=mobile",
     {
       "Content-Type": "application/json",
       Authorization: "Bearer " + auth.accessToken,
@@ -211,10 +211,13 @@ async function signInAccount(index, refreshToken) {
   return lines;
 }
 
-// MITM 抓 token：拦截 App/网页刷新 token 的请求，保存 body 里的 refresh_token
+// MITM 抓 token：拦截 App 刷新 token 的响应，保存响应里的新 refresh_token。
+// 注意必须抓响应不能抓请求：请求里的旧 token 用完即作废，
+// 响应里的才是轮换后的新 token（参考 lowking/Scripts 的做法）。
 function captureToken() {
   try {
-    const body = $request.body || "";
+    const body =
+      (typeof $response !== "undefined" && $response && $response.body) || "";
     const data = JSON.parse(body);
     if (data && data.refresh_token) {
       saveToken(1, data.refresh_token);
@@ -224,7 +227,7 @@ function captureToken() {
         "已保存，定时签到将自动使用。可以关闭获取 token 的重写了。"
       );
     } else {
-      console.log("阿里云盘 token 抓取：请求里没有 refresh_token");
+      console.log("阿里云盘 token 抓取：响应里没有 refresh_token");
     }
   } catch (e) {
     console.log("阿里云盘 token 抓取失败: " + e);
@@ -240,7 +243,7 @@ async function main() {
     typeof $request !== "undefined" &&
     $request &&
     $request.url &&
-    /auth\.aliyundrive\.com\/v2\/account\/token/.test($request.url)
+    /auth\.(aliyundrive|alipan)\.com\/v2\/account\/token/.test($request.url)
   ) {
     captureToken();
     return;
