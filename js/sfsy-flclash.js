@@ -590,6 +590,17 @@ class Account {
   }
 
   async shareLogin() {
+    // 只打印参数名不打印值，方便确认链接里有没有 sign
+    const qIndex = this.refreshUrl.indexOf("?");
+    const paramNames =
+      qIndex >= 0
+        ? this.refreshUrl
+            .slice(qIndex + 1)
+            .split("&")
+            .map((p) => p.split("=")[0])
+            .join(",")
+        : "(无参数)";
+    this.log("token 链接参数: " + paramNames);
     const m = this.refreshUrl.match(/[?&]sign=([^&]+)/);
     if (!m) {
       this.log("token 链接里没有 sign 参数，跳过 shareLogin");
