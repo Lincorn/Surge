@@ -459,6 +459,7 @@ class Account {
       randomHex(8) + "-" + randomHex(4) + "-" + randomHex(4);
     this.memberDayBlack = false;
     this.lines = [];
+    this.diag = [];
     this.hasNews = false;
   }
 
@@ -468,6 +469,13 @@ class Account {
 
   log(msg) {
     console.log("[" + this.label() + "] " + msg);
+  }
+
+  // 登录诊断：只记参数名和接口错误摘要（不记参数值/Cookie），
+  // 登录失败时随上报一起发回，免得再去手机上翻 FlClash 日志。
+  diagLog(msg) {
+    this.diag.push(msg);
+    this.log(msg);
   }
 
   addLine(msg, isNews) {
@@ -600,10 +608,10 @@ class Account {
             .map((p) => p.split("=")[0])
             .join(",")
         : "(无参数)";
-    this.log("token 链接参数: " + paramNames);
+    this.diagLog("token 链接参数: " + paramNames);
     const m = this.refreshUrl.match(/[?&]sign=([^&]+)/);
     if (!m) {
-      this.log("token 链接里没有 sign 参数，跳过 shareLogin");
+      this.diagLog("token 链接里没有 sign 参数，跳过 shareLogin");
       return false;
     }
     let sign = m[1];
@@ -620,22 +628,29 @@ class Account {
       "Accept-Language": "zh-CN,zh-Hans;q=0.9",
     });
     if (res.error || !(res.json && res.json.success)) {
-      this.log("shareLogin 失败: " + this.errorText(res));
+      this.diagLog("shareLogin 失败: " + String(this.errorText(res)).slice(0, 120));
       return false;
     }
     if (!Object.keys(this.cookies).length) {
-      this.log("shareLogin 成功但未捕获到 Cookie");
+      this.diagLog("shareLogin 成功但未捕获到 Cookie");
       return false;
     }
-    return this.checkSession();
+    const ok = await this.checkSession();
+    if (!ok) this.diagLog("shareLogin 成功但探活失败");
+    return ok;
   }
 
   async login() {
     // 先用保存的 Cookie 探活，能用就不碰 token 链接（链接隔夜易失效）
-    if (Object.keys(this.cookies).length && (await this.checkSession())) {
-      this.log("保存的登录态有效，跳过 token 链接登录");
-      saveCookies(this.refreshUrl, this.cookies);
-      return true;
+    if (Object.keys(this.cookies).length) {
+      if (await this.checkSession()) {
+        this.log("保存的登录态有效，跳过 token 链接登录");
+        saveCookies(this.refreshUrl, this.cookies);
+        return true;
+      }
+      this.diagLog("保存的 Cookie 探活失败");
+    } else {
+      this.diagLog("无保存的 Cookie");
     }
     this.cookies = {};
     // 备用登录：用 token 链接里的 sign 调 shareLogin 接口换 Cookie
@@ -655,7 +670,7 @@ class Account {
         "Accept-Language": "zh-CN,zh;q=0.9",
       });
       if (res.error) {
-        this.log("登录请求失败: " + res.error);
+        this.diagLog("token 链接登录请求失败: " + String(res.error).slice(0, 120));
         continue;
       }
       if ([200, 301, 302, 303, 307, 308].includes(res.status)) {
@@ -669,11 +684,11 @@ class Account {
           saveCookies(this.refreshUrl, this.cookies);
           return true;
         }
-        this.log("token 链接登录后探活失败，登录态已失效");
+        this.diagLog("token 链接登录后探活失败，登录态已失效");
         saveCookies(this.refreshUrl, null);
         return false;
       }
-      this.log("登录失败，HTTP " + res.status);
+      this.diagLog("token 链接登录失败，HTTP " + res.status);
       return false;
     }
     return false;
@@ -1108,6 +1123,9 @@ class Account {
   async run(cfg) {
     if (!(await this.login())) {
       this.addLine("登录失败，token 可能已失效，请重新打开小程序获取", true);
+      if (this.diag.length) {
+        this.addLine("登录诊断: " + this.diag.join("；"), true);
+      }
       return;
     }
     if (cfg.mode === "keepalive") {
