@@ -327,7 +327,15 @@ function loadAccounts() {
         });
     }
   } catch (e) {}
-  return accounts;
+  // 同一账号只留最后一条，避免重复签到
+  const deduped = [];
+  accounts.forEach((url) => {
+    const id = accountIdentity(url);
+    const idx = deduped.findIndex((u) => accountIdentity(u) === id);
+    if (idx >= 0) deduped[idx] = url;
+    else deduped.push(url);
+  });
+  return deduped;
 }
 
 function saveAccounts(urls) {
@@ -352,7 +360,8 @@ function accountIdentity(url) {
     const k = pair.slice(0, i);
     if (idKeys.includes(k)) found.push(k + "=" + pair.slice(i + 1));
   });
-  return found.length ? path + "?" + found.sort().join("&") : url;
+  // 身份只看账号参数、不看路径：同一账号不同 share 路径算同一个
+  return found.length ? found.sort().join("&") : url;
 }
 
 // 登录 Cookie 持久化：token 链接隔夜容易失效，把登录后的 Cookie 存下来，
@@ -403,8 +412,11 @@ async function captureToken() {
     "capture",
     "抓取到链接: " + pathOnly + " 参数: " + paramNames
   );
-  // 只保存像登录链接的（带 sign 或微信那套参数），其他 share 链接不覆盖
-  if (!/[?&](sign|cx-at-sign|memId)=/.test(url)) {
+  // 只保存真正的登录链接，其他 share 链接只上报诊断、不保存
+  if (
+    !/\/share\/(weChat\/shareGiftReceiveRedirect|app\/shareRedirect)/.test(url) &&
+    !/[?&]sign=/.test(url)
+  ) {
     console.log("顺丰速运抓取：链接不像登录链接，不保存: " + pathOnly);
     return finish({});
   }
