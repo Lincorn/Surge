@@ -389,8 +389,25 @@ function saveCookies(url, cookies) {
   }
 }
 
-function captureToken() {
+async function captureToken() {
   const url = $request.url;
+  // 抓取诊断上报：只报路径和参数名，确认 App 链接带不带 sign
+  const qIndex = url.indexOf("?");
+  const paramNames =
+    qIndex >= 0
+      ? url.slice(qIndex + 1).split("&").map((p) => p.split("=")[0]).join(",")
+      : "(无参数)";
+  const pathOnly = qIndex >= 0 ? url.slice(0, qIndex) : url;
+  await reportResult(
+    "done",
+    "capture",
+    "抓取到链接: " + pathOnly + " 参数: " + paramNames
+  );
+  // 只保存像登录链接的（带 sign 或微信那套参数），其他 share 链接不覆盖
+  if (!/[?&](sign|cx-at-sign|memId)=/.test(url)) {
+    console.log("顺丰速运抓取：链接不像登录链接，不保存: " + pathOnly);
+    return finish({});
+  }
   const accounts = loadAccounts();
   const identity = accountIdentity(url);
   const existingIndex = accounts.findIndex(
@@ -1158,9 +1175,9 @@ async function main() {
     typeof $request !== "undefined" &&
     $request &&
     $request.url &&
-    /\/mcs-mimp\/share\/(weChat\/shareGiftReceiveRedirect|app\/shareRedirect)/.test($request.url)
+    /\/mcs-mimp\/share\//.test($request.url)
   ) {
-    captureToken();
+    await captureToken();
     return;
   }
 
